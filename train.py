@@ -140,13 +140,12 @@ def train_one_config(config, output_root=cfg.OUTPUT_DIR, verbose=True):
     kf.predict()
     kf.update([x_pos, y_pos])
     x_vec = np.asarray(kf.x, dtype=float).reshape(-1)
-filtered_pos = (
-    float(x_vec[0]) if x_vec.size > 0 else 0.0,
-    float(x_vec[1]) if x_vec.size > 1 else 0.0,
-)
-  
+    filtered_pos = (
+        float(x_vec[0]) if x_vec.size > 0 else 0.0,
+        float(x_vec[1]) if x_vec.size > 1 else 0.0,
+    )
 
-ratio = compression_ratio(config.frame_size, config.latent_size)
+    ratio = compression_ratio(config.frame_size, config.latent_size)
 
     result = dict(
         run_id=config.run_id,
@@ -169,7 +168,7 @@ ratio = compression_ratio(config.frame_size, config.latent_size)
     )
 
     if verbose:
-        print(Fore.MAGENTA + f"Filtered position: {int(kf.x[0])}, {int(kf.x[1])}")
+        print(Fore.MAGENTA + f"Filtered position: {int(filtered_pos[0])}, {int(filtered_pos[1])}")
         print(Fore.MAGENTA + f"Compression: {ratio:.2f}:1")
         collapse_msg = f"epoch {collapse_epoch}" if collapse_epoch is not None else "no collapse detected"
         print(Fore.MAGENTA + f"Collapse: {collapse_msg}")
@@ -181,7 +180,7 @@ ratio = compression_ratio(config.frame_size, config.latent_size)
         bg_history=bg_history,
         psnr_history=psnr_history,
         ssim_history=ssim_history,
-        ratio_curve=ratio_curve.tolist(),
+        ratio_curve=np.asarray(ratio_curve).tolist(),
     )
 
 
