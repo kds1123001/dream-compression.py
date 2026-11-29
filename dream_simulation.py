@@ -1,6 +1,7 @@
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import FancyArrowPatch
 import simpy
 
 
@@ -50,9 +51,6 @@ def compute_density_field(t, fg_err, bg_err, ny=80, nx=220):
     return np.clip(field, 0.01, 1.0)
 
 
-from matplotlib.patches import FancyArrowPatch
-
-
 def draw_axes_triad(fig, origin=(0.065, 0.08), length=0.028):
     ox, oy = origin
 
@@ -90,21 +88,6 @@ def draw_axes_triad(fig, origin=(0.065, 0.08), length=0.028):
         linewidth=1.5,
     )
     fig.add_artist(arrow_z)
-    fig.text(ox - 0.016, oy - 0.020, "Z", color="#e2e8f0", fontsize=8)
-    fig.text(ox + length + 0.003, oy - 0.005, "X", color="#e2e8f0", fontsize=8)
-
-    fig.annotate(
-        "", xy=(ox, oy + length), xytext=(ox, oy),
-        xycoords="figure fraction",
-        arrowprops=dict(arrowstyle="->", color="#22c55e", lw=1.5),
-    )
-    fig.text(ox - 0.003, oy + length + 0.005, "Y", color="#e2e8f0", fontsize=8)
-
-    fig.annotate(
-        "", xy=(ox - 0.009, oy - 0.013), xytext=(ox, oy),
-        xycoords="figure fraction",
-        arrowprops=dict(arrowstyle="->", color="#3b82f6", lw=1.5),
-    )
     fig.text(ox - 0.016, oy - 0.020, "Z", color="#e2e8f0", fontsize=8)
 
 
