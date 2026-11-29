@@ -5,45 +5,54 @@ import torch.nn as nn
 
 class KalmanFilter2D:
     def __init__(self):
-        self.x = np.array([[0], [0], [0], [0]], dtype=float)
-        self.F = np.array([
-            [1, 0, 1, 0],
-            [0, 1, 0, 1],
-            [0, 0, 1, 0],
-            [0, 0, 0, 1],
-        ])
-        self.H = np.array([
-            [1, 0, 0, 0],
-            [0, 1, 0, 0],
-        ])
-        self.P = np.eye(4) * 1000
-        self.R = np.eye(2) * 5
-        self.Q = np.eye(4) * 0.1
+        self.x = np.array([[0.0], [0.0], [0.0], [0.0]], dtype=float)
+        self.F = np.array(
+            [
+                [1.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            dtype=float,
+        )
+        self.H = np.array(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+            ],
+            dtype=float,
+        )
+        self.P = np.eye(4, dtype=float) * 1000.0
+        self.R = np.eye(2, dtype=float) * 5.0
+        self.Q = np.eye(4, dtype=float) * 0.1
 
     def predict(self):
         self.x = self.F @ self.x
         self.P = self.F @ self.P @ self.F.T + self.Q
 
     def update(self, z):
-        z = np.array(z).reshape(2, 1)
-        y = z - self.H @ self.x
+        z_vec = np.asarray(z, dtype=float).reshape(2, 1)
+        y = z_vec - self.H @ self.x
         S = self.H @ self.P @ self.H.T + self.R
-        K = self.P @ self.H.T @ np.linalg.inv(S)
+        # K = P H^T S^{-1}  =>  K^T = S^{-1} (P H^T)^T
+        K_T = np.linalg.solve(S, (self.P @ self.H.T).T)
+        K = K_T.T
         self.x = self.x + K @ y
-        self.P = (np.eye(4) - K @ self.H) @ self.P
+        self.P = (np.eye(4, dtype=float) - K @ self.H) @ self.P
 
     def track_sequence(self, positions):
         tracked = []
         for pos in positions:
             self.predict()
             self.update(pos)
-            tracked.append((float(self.x[0]), float(self.x[1])))
+            tracked.append((float(self.x[0, 0]), float(self.x[1, 0])))
         return tracked
 
 
 class Encoder(nn.Module):
     def __init__(self, latent_size, frame_size=64, in_channels=3):
         super().__init__()
+        self.frame_size = frame_size
         self.encoded_hw = frame_size // 4
         self.conv1 = nn.Conv2d(in_channels, 32, 4, 2, 1)
         self.conv2 = nn.Conv2d(32, 64, 4, 2, 1)
@@ -52,6 +61,10 @@ class Encoder(nn.Module):
         self.fc = nn.Linear(64 * self.encoded_hw * self.encoded_hw, latent_size)
 
     def forward(self, x):
+        if x.shape[-2] != self.frame_size or x.shape[-1] != self.frame_size:
+            raise ValueError(
+                f"Expected spatial size ({self.frame_size}, {self.frame_size}), got ({x.shape[-2]}, {x.shape[-1]})"
+            )
         x = self.act(self.conv1(x))
         x = self.act(self.conv2(x))
         x = self.flatten(x)
@@ -129,34 +142,37 @@ class DreamNet(nn.Module):
     def __init__(self, latent_size=2, decoder_variant="transpose", frame_size=64):
         super().__init__()
         if decoder_variant not in DECODER_REGISTRY:
-            raise ValueError(f"Unknown decoder_variant '{decoder_variant}'. Options: {list(DECODER_REGISTRY)}")
+            raise ValueError(
+                f"Unknown decoder_variant '{decoder_variant}'. Options: {list(DECODER_REGISTRY)}"
+            )
         if frame_size % 4 != 0:
             raise ValueError("frame_size must be divisible by 4")
+        if latent_size <= 0:
+            raise ValueError("latent_size must be positive")
         self.latent_size = latent_size
         self.decoder_variant = decoder_variant
+        self.frame_size = frame_size
         self.encoder = Encoder(latent_size, frame_size)
         self.lstm = nn.LSTM(latent_size, latent_size, batch_first=True)
         self.decoder = DECODER_REGISTRY[decoder_variant](latent_size, frame_size)
 
+    def _encode_latent_seq(self, x):
+        if x.ndim != 5:
+            raise ValueError(f"Expected 5D input (B, T, C, H, W), got shape {tuple(x.shape)}")
+        _, T, _, _, _ = x.shape
+        if T == 0:
+            raise ValueError("Sequence length T must be at least 1")
+        latent = [self.encoder(x[:, t]) for t in range(T)]
+        latent_seq = torch.stack(latent, dim=1)
+        output, _ = self.lstm(latent_seq)
+        return output[:, -1]
+
     def forward(self, x):
-        B, T, C, H, W = x.shape
-        latent = []
-        for t in range(T):
-            z = self.encoder(x[:, t])
-            latent.append(z)
-        latent = torch.stack(latent, dim=1)
-        output, _ = self.lstm(latent)
-        predicted = output[:, -1]
+        predicted = self._encode_latent_seq(x)
         return self.decoder(predicted)
 
     def encode_sequence(self, x):
-        B, T, C, H, W = x.shape
-        latent = []
-        for t in range(T):
-            latent.append(self.encoder(x[:, t]))
-        latent = torch.stack(latent, dim=1)
-        output, _ = self.lstm(latent)
-        return output[:, -1]
+        return self._encode_latent_seq(x)
 
 
 def build_model(config, device):
