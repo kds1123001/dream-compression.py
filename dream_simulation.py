@@ -50,13 +50,47 @@ def compute_density_field(t, fg_err, bg_err, ny=80, nx=220):
     return np.clip(field, 0.01, 1.0)
 
 
+from matplotlib.patches import FancyArrowPatch
+
+
 def draw_axes_triad(fig, origin=(0.065, 0.08), length=0.028):
     ox, oy = origin
-    fig.annotate(
-        "", xy=(ox + length, oy), xytext=(ox, oy),
-        xycoords="figure fraction",
-        arrowprops=dict(arrowstyle="->", color="#ef4444", lw=1.5),
+
+    arrow_x = FancyArrowPatch(
+        (ox, oy),
+        (ox + length, oy),
+        transform=fig.transFigure,
+        arrowstyle="->",
+        mutation_scale=10,
+        color="#ef4444",
+        linewidth=1.5,
     )
+    fig.add_artist(arrow_x)
+    fig.text(ox + length + 0.003, oy - 0.005, "X", color="#e2e8f0", fontsize=8)
+
+    arrow_y = FancyArrowPatch(
+        (ox, oy),
+        (ox, oy + length),
+        transform=fig.transFigure,
+        arrowstyle="->",
+        mutation_scale=10,
+        color="#22c55e",
+        linewidth=1.5,
+    )
+    fig.add_artist(arrow_y)
+    fig.text(ox - 0.003, oy + length + 0.005, "Y", color="#e2e8f0", fontsize=8)
+
+    arrow_z = FancyArrowPatch(
+        (ox, oy),
+        (ox - 0.009, oy - 0.013),
+        transform=fig.transFigure,
+        arrowstyle="->",
+        mutation_scale=10,
+        color="#3b82f6",
+        linewidth=1.5,
+    )
+    fig.add_artist(arrow_z)
+    fig.text(ox - 0.016, oy - 0.020, "Z", color="#e2e8f0", fontsize=8)
     fig.text(ox + length + 0.003, oy - 0.005, "X", color="#e2e8f0", fontsize=8)
 
     fig.annotate(
