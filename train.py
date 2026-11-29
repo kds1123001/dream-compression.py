@@ -146,7 +146,7 @@ filtered_pos = (
 )
   
 
-    ratio = compression_ratio(config.frame_size, config.latent_size)
+ratio = compression_ratio(config.frame_size, config.latent_size)
 
     result = dict(
         run_id=config.run_id,
