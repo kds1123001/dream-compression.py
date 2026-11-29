@@ -28,6 +28,12 @@ from plots import (
 
 colorama_init(autoreset=True)
 
+x_vec = np.asarray(kf.x, dtype=float).reshape(-1)
+filtered_pos = (
+    float(x_vec[0]) if x_vec.size > 0 else 0.0,
+    float(x_vec[1]) if x_vec.size > 1 else 0.0,
+)
+
 
 def evaluate(model, loader, device):
     if loader is None:
@@ -140,11 +146,7 @@ def train_one_config(config, output_root=cfg.OUTPUT_DIR, verbose=True):
     kf.predict()
     kf.update([x_pos, y_pos])
     filtered_pos = (float(kf.x[0]), float(kf.x[1]))
-    x_vec = np.asarray(kf.x, dtype=float).reshape(-1)
-filtered_pos = (
-    float(x_vec[0]) if x_vec.size > 0 else 0.0,
-    float(x_vec[1]) if x_vec.size > 1 else 0.0,
-)
+  
 
     ratio = compression_ratio(config.frame_size, config.latent_size)
 
