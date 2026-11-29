@@ -1,220 +1,147 @@
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap, BoundaryNorm
-from matplotlib.patches import FancyArrowPatch
 import simpy
 
 
-def build_sciviz_cmap():
-    colors = [
-        "#081d58",
-        "#0c2c84",
-        "#1d4ed8",
-        "#38bdf8",
-        "#f8fafc",
-        "#fb923c",
-        "#dc2626",
-        "#991b1b",
-        "#581828",
-    ]
-    cmap = ListedColormap(colors)
-    bounds = np.linspace(0.01, 1.0, len(colors) + 1)
-    norm = BoundaryNorm(bounds, cmap.N)
-    return cmap, norm
+def render_dream_scene(t, true_pos, pred_pos, kf_pos, fg_err, bg_err, collapsed):
+    grid_size = 64
+    yy, xx = np.mgrid[0:grid_size, 0:grid_size].astype(np.float32)
+
+    bg_level = np.clip(0.10 + 0.03 * np.sin(0.25 * t), 0.05, 0.20)
+    canvas = np.full((grid_size, grid_size, 3), bg_level, dtype=np.float32)
+
+    stripe = 0.04 * np.sin(0.35 * xx + 0.2 * np.cos(0.15 * t))
+    canvas[:, :, 2] = np.clip(canvas[:, :, 2] + stripe + 0.06, 0.0, 1.0)
+
+    tx, ty = true_pos
+    dist_true = np.sqrt((xx - tx) ** 2 + (yy - ty) ** 2)
+    obj_mask = np.exp(-((dist_true / 5.2) ** 2))
+    canvas[:, :, 0] = np.clip(canvas[:, :, 0] + 0.85 * obj_mask, 0.0, 1.0)
+    canvas[:, :, 1] = np.clip(canvas[:, :, 1] + 0.35 * obj_mask, 0.0, 1.0)
+
+    px, py = pred_pos
+    dream_radius = 4.5 + fg_err * 28.0 + (6.0 if collapsed else 0.0)
+    dist_dream = np.sqrt((xx - px) ** 2 + (yy - py) ** 2)
+    dream_wave = np.exp(-((dist_dream - dream_radius) / 2.2) ** 2)
+    dream_core = np.exp(-((dist_dream / max(3.0, dream_radius * 0.6)) ** 2))
+
+    canvas[:, :, 1] = np.clip(canvas[:, :, 1] + 0.70 * dream_wave + 0.25 * dream_core, 0.0, 1.0)
+    canvas[:, :, 2] = np.clip(canvas[:, :, 2] + 0.55 * dream_wave, 0.0, 1.0)
+
+    if collapsed:
+        canvas[:, :, 0] = np.clip(canvas[:, :, 0] + 0.25 * (1.0 - bg_err), 0.0, 1.0)
+
+    return np.clip(canvas, 0.0, 1.0), kf_pos
 
 
-def compute_density_field(t, fg_err, bg_err, ny=80, nx=220):
-    y = np.linspace(-1.0, 1.0, ny)[:, None]
-    x = np.linspace(0.0, 3.6, nx)[None, :]
-
-    phase = 0.15 * t
-    jitter = np.clip(fg_err * 0.6, 0.0, 0.25)
-    envelope = (
-        0.42
-        + 0.23 * np.sin(1.7 * x - phase)
-        + jitter * np.sin(5.0 * x - 2.3 * phase)
-    )
-
-    front_a = np.abs(y - envelope * np.sin(2.4 * x - phase))
-    front_b = np.abs(y + envelope * np.sin(2.4 * x - phase))
-    diamond_wave = np.minimum(front_a, front_b)
-
-    shock_band = np.exp(-((diamond_wave / 0.055) ** 2))
-    outer_level = np.clip(0.55 + (0.20 - bg_err) * 0.8, 0.25, 0.88)
-    base_density = np.where(
-        np.abs(y) > (0.48 + 0.18 * np.cos(2.4 * x - phase)),
-        outer_level,
-        0.04,
-    )
-
-    field = base_density + 0.24 * shock_band + 0.05 * np.cos(3.0 * x - phase) * np.cos(3.5 * y)
-    return np.clip(field, 0.01, 1.0)
-
-
-def draw_axes_triad(fig, origin=(0.065, 0.08), length=0.028):
-    ox, oy = origin
-
-    arrow_x = FancyArrowPatch(
-        (ox, oy),
-        (ox + length, oy),
-        transform=fig.transFigure,
-        arrowstyle="->",
-        mutation_scale=10,
-        color="#ef4444",
-        linewidth=1.5,
-    )
-    fig.add_artist(arrow_x)
-    fig.text(ox + length + 0.003, oy - 0.005, "X", color="#e2e8f0", fontsize=8)
-
-    arrow_y = FancyArrowPatch(
-        (ox, oy),
-        (ox, oy + length),
-        transform=fig.transFigure,
-        arrowstyle="->",
-        mutation_scale=10,
-        color="#22c55e",
-        linewidth=1.5,
-    )
-    fig.add_artist(arrow_y)
-    fig.text(ox - 0.003, oy + length + 0.005, "Y", color="#e2e8f0", fontsize=8)
-
-    arrow_z = FancyArrowPatch(
-        (ox, oy),
-        (ox - 0.009, oy - 0.013),
-        transform=fig.transFigure,
-        arrowstyle="->",
-        mutation_scale=10,
-        color="#3b82f6",
-        linewidth=1.5,
-    )
-    fig.add_artist(arrow_z)
-    fig.text(ox - 0.016, oy - 0.020, "Z", color="#e2e8f0", fontsize=8)
-
-
-def sim_step_process(env, state, ax_field, im_field, term_text, max_steps=20):
+def dream_simpy_process(env, state, ax, im, scatter_true, scatter_kf, scatter_pred, info_text, max_steps=60):
     loss = 0.195
     fg_err = 0.165
     bg_err = 0.175
-    psnr = 7.40
-    ssim = 0.190
-    kf_x, kf_y = 20, 47
-    ratio = 768.00
+    kf_x, kf_y = 20.0, 47.0
+    vx, vy = 1.4, -0.8
+    pred_x, pred_y = 20.0, 47.0
 
     while env.now <= max_steps:
         step = int(env.now)
 
+        true_x = 32.0 + 18.0 * np.cos(0.11 * step)
+        true_y = 32.0 + 14.0 * np.sin(0.19 * step)
+
+        meas_x = true_x + np.random.normal(0.0, 1.1)
+        meas_y = true_y + np.random.normal(0.0, 1.1)
+
+        vx = 0.7 * vx + 0.3 * (meas_x - kf_x)
+        vy = 0.7 * vy + 0.3 * (meas_y - kf_y)
+        kf_x = 0.65 * (kf_x + vx) + 0.35 * meas_x
+        kf_y = 0.65 * (kf_y + vy) + 0.35 * meas_y
+
         burst = state["burst"]
-        loss = max(0.012, loss * 0.94 - 0.002 + 0.015 * burst)
-        fg_err = max(0.010, fg_err * (0.95 if burst == 0 else 1.06))
-        bg_err = max(0.008, bg_err * 0.92)
-        fitness = 1.0 / max(loss, 1e-6)
-        psnr = min(34.0, psnr + (0.65 if burst == 0 else -0.4))
-        ssim = min(0.96, max(0.12, ssim + (0.025 if burst == 0 else -0.02)))
-        kf_x = int((kf_x + 2 + 4 * burst) % 64)
-        kf_y = int((kf_y + 1 - 3 * burst) % 64)
+        loss = max(0.012, loss * 0.94 - 0.0015 + 0.020 * burst)
+        fg_err = max(0.015, fg_err * (0.94 if burst == 0 else 1.18))
+        bg_err = max(0.010, bg_err * 0.93)
 
-        collapse_status = (
-            f"epoch {step}" if (fg_err / max(bg_err, 1e-6) > 2.2 and step >= 5) else "no collapse detected"
+        collapsed = (fg_err / max(bg_err, 1e-6)) > 2.2 and step >= 6
+
+        if collapsed:
+            pred_x = 0.85 * pred_x + 0.15 * 32.0
+            pred_y = 0.85 * pred_y + 0.15 * 32.0
+        else:
+            pred_x = kf_x + 1.5 * vx + burst * np.sin(step) * 5.0
+            pred_y = kf_y + 1.5 * vy + burst * np.cos(step) * 5.0
+
+        frame, (fx, fy) = render_dream_scene(
+            env.now,
+            (true_x, true_y),
+            (pred_x, pred_y),
+            (fx_val := kf_x, fy_val := kf_y),
+            fg_err,
+            bg_err,
+            collapsed,
         )
 
-        field = compute_density_field(env.now, fg_err, bg_err)
-        im_field.set_data(field)
-        ax_field.set_title(f"Time: {step}", color="#f1f5f9", fontsize=10, pad=8)
+        im.set_data(frame)
+        scatter_true.set_offsets([[true_x, true_y]])
+        scatter_kf.set_offsets([[fx_val, fy_val]])
+        scatter_pred.set_offsets([[pred_x, pred_y]])
 
-        log_line = (
-            f"Epoch {step:02d}/{max_steps:02d} | Loss:{loss:.5f} | Fit:{fitness:.2f} | "
-            f"fg:{fg_err:.4f} bg:{bg_err:.4f} | PSNR:{psnr:.2f} SSIM:{ssim:.3f}"
+        status_line = f"COLLAPSED @ t={step}" if collapsed else "tracking / dreaming"
+        ax.set_title(f"t={step:02d} | {status_line}", color="#e2e8f0", fontsize=10, pad=8)
+
+        info_text.set_text(
+            f"loss={loss:.4f}  fg={fg_err:.3f}  bg={bg_err:.3f}\n"
+            f"kf=({fx_val:4.1f}, {fy_val:4.1f})  dream=({pred_x:4.1f}, {pred_y:4.1f})"
         )
-        state["lines"].append(log_line)
-        state["lines"] = state["lines"][-11:]
 
-        footer = (
-            f"------------------------------------------------------------\n"
-            f"Filtered position: {kf_x}, {kf_y}\n"
-            f"Compression: {ratio:.2f}:1\n"
-            f"Collapse: {collapse_status}"
-        )
-        term_text.set_text("\n".join(state["lines"]) + "\n" + footer)
-
-        plt.pause(0.06)
+        plt.pause(0.05)
         yield env.timeout(1)
 
 
-def motion_burst_process(env, state, interval=7):
+def burst_process(env, state, interval=14):
     while True:
         yield env.timeout(interval)
         state["burst"] = 1.0
-        state["lines"].append(f"[simpy @ t={int(env.now)}] high-motion burst injected")
-        yield env.timeout(2)
+        yield env.timeout(3)
         state["burst"] = 0.0
 
 
 def main():
-    bg_color = "#3b434e"
-    term_bg = "#0f172a"
-
     plt.ion()
-    fig = plt.figure(figsize=(13.5, 5.8), facecolor=bg_color)
+    fig, ax = plt.subplots(figsize=(6.8, 6.8), facecolor="#0b1020")
+    ax.set_facecolor("#0b1020")
+    ax.set_xlim(0, 63)
+    ax.set_ylim(63, 0)
+    ax.tick_params(colors="#94a3b8", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#334155")
 
-    cax = fig.add_axes([0.02, 0.20, 0.016, 0.62])
-    ax_field = fig.add_axes([0.095, 0.24, 0.45, 0.52], facecolor=bg_color)
+    init_frame, _ = render_dream_scene(0.0, (50.0, 32.0), (20.0, 47.0), (20.0, 47.0), 0.165, 0.175, False)
+    im = ax.imshow(init_frame, interpolation="bilinear")
 
-    ax_term = fig.add_axes([0.575, 0.14, 0.40, 0.74], facecolor=term_bg)
-    ax_term.set_xticks([])
-    ax_term.set_yticks([])
-    for spine in ax_term.spines.values():
-        spine.set_color("#475569")
-        spine.set_linewidth(1.0)
-    ax_term.set_title("Terminal Output (SimPy + DreamNet)", color="#e2e8f0", fontsize=9.5, loc="left", pad=8)
+    scatter_true = ax.scatter([50.0], [32.0], c="#ff595e", s=36, label="target")
+    scatter_kf = ax.scatter([20.0], [47.0], c="#ffca3a", s=45, marker="x", label="kalman")
+    scatter_pred = ax.scatter([20.0], [47.0], c="#38bdf8", s=55, facecolors="none", edgecolors="#38bdf8", linewidths=1.5, label="dream pred")
 
-    cmap, norm = build_sciviz_cmap()
-    init_field = compute_density_field(0.0, 0.165, 0.175)
-    im_field = ax_field.imshow(init_field, cmap=cmap, norm=norm, aspect="auto", interpolation="nearest")
+    ax.legend(loc="upper right", frameon=True, facecolor="#111827", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
 
-    ny, nx = init_field.shape
-    ax_field.set_xticks(np.arange(0, nx, 4))
-    ax_field.set_yticks(np.arange(0, ny, 4))
-    ax_field.set_xticklabels([])
-    ax_field.set_yticklabels([])
-    ax_field.tick_params(length=0)
-    ax_field.grid(color="#94a3b8", alpha=0.14, linewidth=0.5)
-    for spine in ax_field.spines.values():
-        spine.set_visible(False)
-
-    cbar = fig.colorbar(im_field, cax=cax)
-    cbar.ax.yaxis.set_ticks_position("right")
-    ticks = [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.01]
-    cbar.set_ticks(ticks)
-    cbar.set_ticklabels(["1.000", "0.9", "0.8", "0.7", "0.6", "0.5", "0.4", "0.3", "0.2", "0.1", "0.010"])
-    cbar.ax.tick_params(colors="#e2e8f0", labelsize=8, length=2)
-    cax.set_title("density", color="#e2e8f0", fontsize=8, loc="left", pad=6)
-
-    draw_axes_triad(fig)
-
-    term_text = ax_term.text(
-        0.03,
-        0.96,
+    info_text = ax.text(
+        0.02,
+        0.02,
         "",
-        transform=ax_term.transAxes,
-        va="top",
+        transform=ax.transAxes,
+        va="bottom",
         ha="left",
         family="monospace",
-        fontsize=7.8,
-        color="#86efac",
+        fontsize=8,
+        color="#f8fafc",
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#111827", edgecolor="#334155", alpha=0.88),
     )
 
-    state = {
-        "burst": 0.0,
-        "lines": [
-            "Run: smoke_pendulum_L4_transpose_mw_on  device=cpu",
-            "============================================================",
-        ],
-    }
-
+    state = {"burst": 0.0}
     env = simpy.Environment()
-    env.process(motion_burst_process(env, state, interval=7))
-    env.process(sim_step_process(env, state, ax_field, im_field, term_text, max_steps=20))
-    env.run(until=21)
+    env.process(burst_process(env, state, interval=14))
+    env.process(dream_simpy_process(env, state, ax, im, scatter_true, scatter_kf, scatter_pred, info_text, max_steps=60))
+    env.run(until=61)
 
     plt.ioff()
     plt.show()
