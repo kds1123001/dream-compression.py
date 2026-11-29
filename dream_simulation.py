@@ -1,147 +1,210 @@
+import inspect
 import numpy as np
+import torch
+import torch.nn.functional as F
 import matplotlib.pyplot as plt
 import simpy
+import models
 
 
-def render_dream_scene(t, true_pos, pred_pos, kf_pos, fg_err, bg_err, collapsed):
-    grid_size = 64
-    yy, xx = np.mgrid[0:grid_size, 0:grid_size].astype(np.float32)
-
-    bg_level = np.clip(0.10 + 0.03 * np.sin(0.25 * t), 0.05, 0.20)
-    canvas = np.full((grid_size, grid_size, 3), bg_level, dtype=np.float32)
-
-    stripe = 0.04 * np.sin(0.35 * xx + 0.2 * np.cos(0.15 * t))
-    canvas[:, :, 2] = np.clip(canvas[:, :, 2] + stripe + 0.06, 0.0, 1.0)
-
-    tx, ty = true_pos
-    dist_true = np.sqrt((xx - tx) ** 2 + (yy - ty) ** 2)
-    obj_mask = np.exp(-((dist_true / 5.2) ** 2))
-    canvas[:, :, 0] = np.clip(canvas[:, :, 0] + 0.85 * obj_mask, 0.0, 1.0)
-    canvas[:, :, 1] = np.clip(canvas[:, :, 1] + 0.35 * obj_mask, 0.0, 1.0)
-
-    px, py = pred_pos
-    dream_radius = 4.5 + fg_err * 28.0 + (6.0 if collapsed else 0.0)
-    dist_dream = np.sqrt((xx - px) ** 2 + (yy - py) ** 2)
-    dream_wave = np.exp(-((dist_dream - dream_radius) / 2.2) ** 2)
-    dream_core = np.exp(-((dist_dream / max(3.0, dream_radius * 0.6)) ** 2))
-
-    canvas[:, :, 1] = np.clip(canvas[:, :, 1] + 0.70 * dream_wave + 0.25 * dream_core, 0.0, 1.0)
-    canvas[:, :, 2] = np.clip(canvas[:, :, 2] + 0.55 * dream_wave, 0.0, 1.0)
-
-    if collapsed:
-        canvas[:, :, 0] = np.clip(canvas[:, :, 0] + 0.25 * (1.0 - bg_err), 0.0, 1.0)
-
-    return np.clip(canvas, 0.0, 1.0), kf_pos
+def instantiate_dream_net(device):
+    net_cls = getattr(models, "DreamNet")
+    sig = inspect.signature(net_cls.__init__)
+    kwargs = {}
+    for name, param in sig.parameters.items():
+        if name == "self":
+            continue
+        if name in ("latent_dim", "z_dim", "hidden_dim"):
+            kwargs[name] = 32 if param.default is inspect._empty else param.default
+        elif name in ("in_channels", "channels"):
+            kwargs[name] = 3 if param.default is inspect._empty else param.default
+        elif name in ("decoder_type", "decoder"):
+            kwargs[name] = "transpose" if param.default is inspect._empty else param.default
+    model = net_cls(**kwargs).to(device)
+    model.eval()
+    return model
 
 
-def dream_simpy_process(env, state, ax, im, scatter_true, scatter_kf, scatter_pred, info_text, max_steps=60):
-    loss = 0.195
-    fg_err = 0.165
-    bg_err = 0.175
-    kf_x, kf_y = 20.0, 47.0
-    vx, vy = 1.4, -0.8
-    pred_x, pred_y = 20.0, 47.0
+def instantiate_kalman():
+    kf_cls = getattr(models, "KalmanFilter2D", None)
+    if kf_cls is None:
+        return None
+    try:
+        return kf_cls()
+    except TypeError:
+        return None
+
+
+def make_pendulum_sequence(t, seq_len=5, size=64):
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+    frames = []
+    centers = []
+    for k in range(seq_len):
+        tk = t + k * 0.35
+        theta = 0.85 * np.sin(0.28 * tk)
+        cx = 32.0 + 18.0 * np.sin(theta)
+        cy = 14.0 + 24.0 * np.cos(theta)
+        centers.append((cx, cy))
+
+        bg = np.full((size, size, 3), 0.12, dtype=np.float32)
+        bg[:, :, 2] = 0.18 + 0.04 * np.sin(0.2 * xx)
+
+        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+        bob = np.exp(-((dist / 4.2) ** 2))
+        bg[:, :, 0] = np.clip(bg[:, :, 0] + 0.85 * bob, 0.0, 1.0)
+        bg[:, :, 1] = np.clip(bg[:, :, 1] + 0.45 * bob, 0.0, 1.0)
+        frames.append(bg)
+
+    arr = np.stack(frames, axis=0)
+    tensor = torch.from_numpy(arr).permute(0, 3, 1, 2).unsqueeze(0)
+    return tensor, arr, centers
+
+
+def forward_dream_net(model, seq_tensor):
+    try:
+        out = model(seq_tensor)
+    except Exception:
+        out = model(seq_tensor[:, -1])
+
+    if isinstance(out, (tuple, list)):
+        out = out[0]
+    if out.ndim == 5:
+        out = out[:, -1]
+    return torch.clamp(out, 0.0, 1.0)
+
+
+def sim_process(env, model, kf, device, state, axes, images, term_text, max_steps=30):
+    ax_in, ax_rec, ax_err = axes
+    im_in, im_rec, im_err = images
 
     while env.now <= max_steps:
         step = int(env.now)
+        seq_tensor, arr_frames, centers = make_pendulum_sequence(env.now, seq_len=5, size=64)
+        seq_tensor = seq_tensor.to(device)
+        target_tensor = seq_tensor[:, -1]
 
-        true_x = 32.0 + 18.0 * np.cos(0.11 * step)
-        true_y = 32.0 + 14.0 * np.sin(0.19 * step)
+        with torch.no_grad():
+            pred_tensor = forward_dream_net(model, seq_tensor)
+            loss_val = F.mse_loss(pred_tensor, target_tensor).item()
 
-        meas_x = true_x + np.random.normal(0.0, 1.1)
-        meas_y = true_y + np.random.normal(0.0, 1.1)
+        target_np = target_tensor[0].permute(1, 2, 0).cpu().numpy()
+        pred_np = pred_tensor[0].permute(1, 2, 0).cpu().numpy()
+        err_map = np.mean(np.abs(target_np - pred_np), axis=-1)
 
-        vx = 0.7 * vx + 0.3 * (meas_x - kf_x)
-        vy = 0.7 * vy + 0.3 * (meas_y - kf_y)
-        kf_x = 0.65 * (kf_x + vx) + 0.35 * meas_x
-        kf_y = 0.65 * (kf_y + vy) + 0.35 * meas_y
+        cx, cy = centers[-1]
+        yy, xx = np.mgrid[0:64, 0:64]
+        fg_mask = ((xx - cx) ** 2 + (yy - cy) ** 2) <= (6.0 ** 2)
+        fg_err = float(err_map[fg_mask].mean()) if np.any(fg_mask) else float(err_map.mean())
+        bg_err = float(err_map[~fg_mask].mean()) if np.any(~fg_mask) else float(err_map.mean())
 
-        burst = state["burst"]
-        loss = max(0.012, loss * 0.94 - 0.0015 + 0.020 * burst)
-        fg_err = max(0.015, fg_err * (0.94 if burst == 0 else 1.18))
-        bg_err = max(0.010, bg_err * 0.93)
-
-        collapsed = (fg_err / max(bg_err, 1e-6)) > 2.2 and step >= 6
-
-        if collapsed:
-            pred_x = 0.85 * pred_x + 0.15 * 32.0
-            pred_y = 0.85 * pred_y + 0.15 * 32.0
+        if kf is not None:
+            try:
+                if hasattr(kf, "predict") and hasattr(kf, "update"):
+                    kf.predict()
+                    kf_out = kf.update(np.array([cx, cy], dtype=np.float32))
+                else:
+                    kf_out = kf(np.array([cx, cy], dtype=np.float32))
+                kf_x, kf_y = float(kf_out[0]), float(kf_out[1])
+            except Exception:
+                kf_x, kf_y = cx, cy
         else:
-            pred_x = kf_x + 1.5 * vx + burst * np.sin(step) * 5.0
-            pred_y = kf_y + 1.5 * vy + burst * np.cos(step) * 5.0
+            kf_x, kf_y = cx, cy
 
-        frame, (fx, fy) = render_dream_scene(
-            env.now,
-            (true_x, true_y),
-            (pred_x, pred_y),
-            (fx_val := kf_x, fy_val := kf_y),
-            fg_err,
-            bg_err,
-            collapsed,
+        collapsed = (fg_err / max(bg_err, 1e-6)) > 2.5 and step >= 5
+
+        im_in.set_data(target_np)
+        im_rec.set_data(pred_np)
+        im_err.set_data(err_map)
+        im_err.set_clim(0.0, max(0.05, float(err_map.max())))
+
+        ax_in.set_title(f"Real Input (t={step})", color="#e2e8f0", fontsize=9)
+        ax_rec.set_title("DreamNet Output", color="#e2e8f0", fontsize=9)
+        ax_err.set_title("Abs Pixel Error", color="#e2e8f0", fontsize=9)
+
+        line = (
+            f"t={step:02d}/{max_steps:02d} | MSE:{loss_val:.5f} | "
+            f"fg:{fg_err:.4f} bg:{bg_err:.4f}"
         )
+        state["lines"].append(line)
+        state["lines"] = state["lines"][-12:]
 
-        im.set_data(frame)
-        scatter_true.set_offsets([[true_x, true_y]])
-        scatter_kf.set_offsets([[fx_val, fy_val]])
-        scatter_pred.set_offsets([[pred_x, pred_y]])
-
-        status_line = f"COLLAPSED @ t={step}" if collapsed else "tracking / dreaming"
-        ax.set_title(f"t={step:02d} | {status_line}", color="#e2e8f0", fontsize=10, pad=8)
-
-        info_text.set_text(
-            f"loss={loss:.4f}  fg={fg_err:.3f}  bg={bg_err:.3f}\n"
-            f"kf=({fx_val:4.1f}, {fy_val:4.1f})  dream=({pred_x:4.1f}, {pred_y:4.1f})"
+        footer = (
+            "------------------------------------------\n"
+            f"Target pos : ({cx:5.1f}, {cy:5.1f})\n"
+            f"Kalman pos : ({kf_x:5.1f}, {kf_y:5.1f})\n"
+            f"Status     : {'COLLAPSE' if collapsed else 'OK'}"
         )
+        term_text.set_text("\n".join(state["lines"]) + "\n" + footer)
 
-        plt.pause(0.05)
+        plt.pause(0.06)
         yield env.timeout(1)
 
 
-def burst_process(env, state, interval=14):
-    while True:
-        yield env.timeout(interval)
-        state["burst"] = 1.0
-        yield env.timeout(3)
-        state["burst"] = 0.0
-
-
 def main():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = instantiate_dream_net(device)
+    kf = instantiate_kalman()
+
     plt.ion()
-    fig, ax = plt.subplots(figsize=(6.8, 6.8), facecolor="#0b1020")
-    ax.set_facecolor("#0b1020")
-    ax.set_xlim(0, 63)
-    ax.set_ylim(63, 0)
-    ax.tick_params(colors="#94a3b8", labelsize=8)
-    for spine in ax.spines.values():
-        spine.set_color("#334155")
+    fig = plt.figure(figsize=(13.5, 5.2), facecolor="#0b1020")
 
-    init_frame, _ = render_dream_scene(0.0, (50.0, 32.0), (20.0, 47.0), (20.0, 47.0), 0.165, 0.175, False)
-    im = ax.imshow(init_frame, interpolation="bilinear")
+    ax_in = fig.add_axes([0.03, 0.18, 0.18, 0.64])
+    ax_rec = fig.add_axes([0.23, 0.18, 0.18, 0.64])
+    ax_err = fig.add_axes([0.43, 0.18, 0.18, 0.64])
+    ax_term = fig.add_axes([0.64, 0.14, 0.33, 0.72], facecolor="#0f172a")
 
-    scatter_true = ax.scatter([50.0], [32.0], c="#ff595e", s=36, label="target")
-    scatter_kf = ax.scatter([20.0], [47.0], c="#ffca3a", s=45, marker="x", label="kalman")
-    scatter_pred = ax.scatter([20.0], [47.0], c="#38bdf8", s=55, facecolors="none", edgecolors="#38bdf8", linewidths=1.5, label="dream pred")
+    for ax in (ax_in, ax_rec, ax_err):
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_color("#334155")
 
-    ax.legend(loc="upper right", frameon=True, facecolor="#111827", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8)
+    ax_term.set_xticks([])
+    ax_term.set_yticks([])
+    for spine in ax_term.spines.values():
+        spine.set_color("#475569")
+    ax_term.set_title(f"Live DreamNet Telemetry ({device})", color="#e2e8f0", fontsize=9.5, loc="left", pad=8)
 
-    info_text = ax.text(
-        0.02,
-        0.02,
+    blank = np.zeros((64, 64, 3), dtype=np.float32)
+    im_in = ax_in.imshow(blank)
+    im_rec = ax_rec.imshow(blank)
+    im_err = ax_err.imshow(np.zeros((64, 64), dtype=np.float32), cmap="magma", vmin=0.0, vmax=0.5)
+
+    term_text = ax_term.text(
+        0.03,
+        0.96,
         "",
-        transform=ax.transAxes,
-        va="bottom",
+        transform=ax_term.transAxes,
+        va="top",
         ha="left",
         family="monospace",
-        fontsize=8,
-        color="#f8fafc",
-        bbox=dict(boxstyle="round,pad=0.35", facecolor="#111827", edgecolor="#334155", alpha=0.88),
+        fontsize=7.8,
+        color="#86efac",
+        clip_on=True,
     )
 
-    state = {"burst": 0.0}
+    state = {
+        "lines": [
+            f"Loaded {model.__class__.__name__} from models.py",
+            "==========================================",
+        ]
+    }
+
     env = simpy.Environment()
-    env.process(burst_process(env, state, interval=14))
-    env.process(dream_simpy_process(env, state, ax, im, scatter_true, scatter_kf, scatter_pred, info_text, max_steps=60))
-    env.run(until=61)
+    env.process(
+        sim_process(
+            env,
+            model,
+            kf,
+            device,
+            state,
+            (ax_in, ax_rec, ax_err),
+            (im_in, im_rec, im_err),
+            term_text,
+            max_steps=30,
+        )
+    )
+    env.run(until=31)
 
     plt.ioff()
     plt.show()
