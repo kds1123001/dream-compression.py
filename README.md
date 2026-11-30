@@ -199,3 +199,7 @@ Pixel MSE vs Reference
 
 - **Empirical Boundaries:** All loss curves, PSNR figures, and rollout drift rates are empirical measurements obtained on `64x64` synthetic pendulum sequences or user-supplied `.npy` datasets.
 - **Closed-Loop Limitations:** Because `rollout_future_dreams()` feeds pixel-space predictions back into `DreamNet` without latent state correction or external physics constraints, multi-step rollouts intentionally expose high-frequency blur and positional lag over long horizons.
+
+## credits 
+
+- honestly speaking I CREATED ALL OF THIS MOTHERFUCKING CODE AND FUCKING GITHUB IS SUCKING ASS RATHER THAN REMOVING SOME RANDOM ASS USER NAMED "samrdii" WHAT THE FUCK ARE YOU DOING GITHUB AND FOR ANYONE WONDERING ONLY I CREATED THIS ASS SHIT
