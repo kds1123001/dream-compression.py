@@ -128,6 +128,26 @@ class TrainingDashboard:
         self.term_text.set_text("\n".join(self.lines))
         plt.pause(0.05)
 
+    def show_dream_rollout_step(self, step_info, horizon, delay=0.18):
+        step_num = step_info["step"]
+        cx = step_info["x"]
+        cy = step_info["y"]
+        mse_val = step_info["mse"]
+
+        self.im_in.set_data(step_info["gt"])
+        self.im_rec.set_data(step_info["dream"])
+        self.im_err.set_data(step_info["err"])
+        self.im_err.set_clim(0.0, max(0.05, float(step_info["err"].max())))
+
+        self.ax_in.set_title(f"Ref Frame t+{step_num}/{horizon}", color="#c084fc", fontsize=9)
+        self.ax_rec.set_title(f"DreamNet t+{step_num}/{horizon}", color="#c084fc", fontsize=9)
+        self.ax_err.set_title(f"Dream Err t+{step_num}", color="#c084fc", fontsize=9)
+
+        self.lines.append(f"[DREAM +{step_num:02d}/{horizon:02d}] ref=({cx:4.1f},{cy:4.1f}) MSE:{mse_val:.5f}")
+        self.lines = self.lines[-12:]
+        self.term_text.set_text("\n".join(self.lines))
+        plt.pause(delay)
+
     def finish(self):
         plt.ioff()
         plt.show()

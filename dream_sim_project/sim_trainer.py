@@ -70,6 +70,53 @@ def evaluate_user_probe(model, seq_tensor, device):
     return target_np, pred_np, err_map, mse_val
 
 
+def rollout_future_dreams(model, init_seq_tensor, cx, cy, vx, vy, horizon, device):
+    """Autoregressively roll DreamNet forward `horizon` steps using its own predicted frames."""
+    model.eval()
+    window = init_seq_tensor.to(device).clone()
+    size = window.shape[-1]
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+
+    rollout_steps = []
+    cur_x = float(cx)
+    cur_y = float(cy)
+
+    with torch.no_grad():
+        for step_idx in range(1, horizon + 1):
+            cur_x = float(np.clip(cur_x + vx, 4.0, size - 5.0))
+            cur_y = float(np.clip(cur_y + vy, 4.0, size - 5.0))
+
+            bg = np.full((size, size, 3), 0.12, dtype=np.float32)
+            bg[:, :, 2] = 0.18 + 0.04 * np.sin(0.2 * xx)
+            dist = np.sqrt((xx - cur_x) ** 2 + (yy - cur_y) ** 2)
+            bob = np.exp(-((dist / 4.2) ** 2))
+            bg[:, :, 0] = np.clip(bg[:, :, 0] + 0.85 * bob, 0.0, 1.0)
+            bg[:, :, 1] = np.clip(bg[:, :, 1] + 0.45 * bob, 0.0, 1.0)
+
+            gt_frame = torch.from_numpy(bg).permute(2, 0, 1).unsqueeze(0).to(device)
+            dream_frame = forward_dream_net(model, window)
+            step_mse = float(F.mse_loss(dream_frame, gt_frame).item())
+
+            gt_np = gt_frame[0].permute(1, 2, 0).cpu().numpy()
+            dream_np = dream_frame[0].permute(1, 2, 0).cpu().numpy()
+            err_map = np.mean(np.abs(gt_np - dream_np), axis=-1)
+
+            rollout_steps.append({
+                "step": step_idx,
+                "x": cur_x,
+                "y": cur_y,
+                "mse": step_mse,
+                "gt": gt_np,
+                "dream": dream_np,
+                "err": err_map,
+            })
+
+            next_in = dream_frame.unsqueeze(1)
+            window = torch.cat([window[:, 1:], next_in], dim=1)
+
+    return rollout_steps
+
+
 def simpy_epoch_runner(env, model, optimizer, loader, kf, device, dashboard, cfg):
     yy, xx = np.mgrid[0:cfg.image_size, 0:cfg.image_size]
 

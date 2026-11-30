@@ -7,6 +7,7 @@ from sim_trainer import (
     instantiate_kalman,
     simpy_epoch_runner,
     evaluate_user_probe,
+    rollout_future_dreams,
 )
 from sim_visualizer import TrainingDashboard
 
@@ -70,9 +71,10 @@ def interactive_command_loop(model, optimizer, loader, kf, device, dashboard, cf
         print("\n=== Interactive Control Menu ===")
         print("1. Train more epochs")
         print("2. Test custom position & velocity input (DreamNet probe)")
-        print("3. Save checkpoint")
-        print("4. Exit and keep plot open")
-        choice = input("Select action [1-4]: ").strip()
+        print("3. Multi-step future dream rollout (autoregressive prediction)")
+        print("4. Save checkpoint")
+        print("5. Exit and keep plot open")
+        choice = input("Select action [1-5]: ").strip()
 
         if choice == "1":
             extra_epochs = prompt_int("How many additional epochs?", 10)
@@ -95,11 +97,29 @@ def interactive_command_loop(model, optimizer, loader, kf, device, dashboard, cf
             print(f"Probe MSE at ({cx}, {cy}): {mse_val:.6f}")
 
         elif choice == "3":
+            cx = prompt_float("Start X (0-63)", 32.0)
+            cy = prompt_float("Start Y (0-63)", 24.0)
+            vx = prompt_float("Velocity dX per frame", 1.5)
+            vy = prompt_float("Velocity dY per frame", 0.5)
+            horizon = prompt_int("Future dream steps (horizon)", 8)
+            frame_delay = prompt_float("Playback delay per step (sec)", 0.2)
+
+            init_seq = make_single_user_sequence(cx, cy, vx, vy, seq_len=cfg.seq_len, size=cfg.image_size)
+            steps = rollout_future_dreams(model, init_seq, cx, cy, vx, vy, horizon, device)
+            for step_info in steps:
+                dashboard.show_dream_rollout_step(step_info, horizon, delay=frame_delay)
+                print(
+                    f"  t+{step_info['step']:02d}/{horizon:02d} | "
+                    f"ref=({step_info['x']:5.1f}, {step_info['y']:5.1f}) | "
+                    f"MSE={step_info['mse']:.6f}"
+                )
+
+        elif choice == "4":
             save_path = prompt_str("Save checkpoint to", cfg.checkpoint_path)
             torch.save(model.state_dict(), save_path)
             print(f"Saved weights to {save_path}")
 
-        elif choice == "4":
+        elif choice == "5":
             break
 
 
